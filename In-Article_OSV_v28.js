@@ -25,6 +25,10 @@
  
   const PREROLL_PREFETCH_MARGIN = "400px 0px";
   const PREROLL_TIMEOUT_MS = 1800;
+
+  // VAST wrappers: max redirects IMA will follow. 0 = reject every wrapper (inline VAST only),
+  // 1 = allow one hop, 4 = IMA default. A rejected wrapper raises ad error 302 -> next tag in the waterfall.
+  const MAX_VAST_REDIRECTS = 1;
   
 
   const CONTENT_VIDEOS = [
@@ -372,9 +376,18 @@
 
   video.preload = "metadata";
 
+  // Prefer hls.js wherever Media Source Extensions exist (desktop Chrome/Edge/Firefox/Safari, Android).
+  // Use native HLS only on iOS or browsers without MSE: recent Chrome reports native HLS support
+  // but fails on these streams with "media error 4".
+  const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+                 (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const HAS_MSE = !!(window.MediaSource || window.ManagedMediaSource || window.WebKitMediaSource);
+  const CAN_NATIVE_HLS = !!video.canPlayType("application/vnd.apple.mpegurl");
+  const USE_NATIVE_HLS = CAN_NATIVE_HLS && (IS_IOS || !HAS_MSE);
+
   function ensureHlsReady() {
     if (!CONTENT_VIDEO.includes(".m3u8")) return Promise.resolve();
-    if (video.canPlayType("application/vnd.apple.mpegurl")) return Promise.resolve();
+    if (USE_NATIVE_HLS) return Promise.resolve();
     if (window.Hls && window.Hls.isSupported()) return Promise.resolve();
 
     if (hlsReady) return hlsReady;
@@ -389,7 +402,7 @@
       }
 
       const script = document.createElement("script");
-      script.src = "https://cdn.jsdelivr.net/npm/hls.js@latest";
+      script.src = "https://cdn.jsdelivr.net/npm/hls.js@1";
       script.async = true;
       script.dataset.mcHls = "1";
       script.onload = resolve;
@@ -432,7 +445,7 @@
       return;
     }
 
-    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+    if (USE_NATIVE_HLS) {
       video.src = CONTENT_VIDEO;
       video.load();
       return;
@@ -440,7 +453,10 @@
 
     ensureHlsReady()
       .then(() => {
-        if (!window.Hls || !window.Hls.isSupported()) return;
+        if (!window.Hls || !window.Hls.isSupported()) {
+          if (CAN_NATIVE_HLS) { video.src = CONTENT_VIDEO; video.load(); }   // last resort
+          return;
+        }
 
         if (hlsInstance) {
           hlsInstance.destroy();
@@ -461,19 +477,12 @@
       })
       .catch(() => {
         console.warn("[MC Outstream] HLS.js failed to load.");
+        if (CAN_NATIVE_HLS) { video.src = CONTENT_VIDEO; video.load(); }    // last resort
       });
   }
 
-  if (CONTENT_VIDEO.includes(".m3u8")) {
-    const preloadLink = document.createElement("link");
-    preloadLink.rel = "preload";
-    preloadLink.as = "fetch";
-    preloadLink.href = CONTENT_VIDEO;
-    preloadLink.crossOrigin = "anonymous";
-    document.head.appendChild(preloadLink);
-
-    ensureHlsReady().catch(() => {});
-  }
+  // warm up hls.js early (the old <link rel=preload as=fetch> was never used and only produced console warnings)
+  if (CONTENT_VIDEO.includes(".m3u8")) ensureHlsReady().catch(() => {});
 	ensureIMAReady().catch(() => {});
 
   loadContentVideo();
@@ -586,6 +595,7 @@
   }
 
   function initIMA() {
+    try { google.ima.settings.setNumRedirects(MAX_VAST_REDIRECTS); } catch (e) {}   // must run before AdsLoader is created
     adc = new google.ima.AdDisplayContainer(adLayer, video);
     adsLoader = new google.ima.AdsLoader(adc);
     adsLoader.addEventListener(google.ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, onAdsManagerLoaded);
@@ -600,10 +610,6 @@
       .then(initIMA)
       .catch(() => {
         console.warn("[MC Outstream] IMA SDK failed to load. Falling back to content.");
-        if (hlsInstance) {
-          hlsInstance.destroy();
-          hlsInstance = null;
-        }
         isPreroll = false;
         clearPrerollTimer();
         video.play().catch(() => {});
